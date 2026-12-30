@@ -1,7 +1,6 @@
 import Foundation
 
 enum Systeme {
-    /// Identifiant disque du type disk10s1. Rien d'autre n'est interpolé dans un shell.
     static func identifiantSain(_ id: String) -> Bool {
         guard !id.isEmpty, id.count < 32 else { return false }
         let ok = Set("abcdefghijklmnopqrstuvwxyz0123456789")
@@ -44,8 +43,6 @@ enum Systeme {
         return (p.terminationStatus, data)
     }
 
-    /// Lignes `mount` : source NFS -> (point, lecture seule).
-    /// ntfsmac publie en général `disk10s1.local:/ on /Volumes/... (nfs,...)`.
     static func montagesNFS() -> [String: (String, Bool)] {
         let texte = String(decoding: lancer("/sbin/mount", []).sortie, as: UTF8.self)
         var resultat: [String: (String, Bool)] = [:]
@@ -71,10 +68,6 @@ enum Systeme {
         return identifiantSain(sansLocal) ? sansLocal : ""
     }
 
-    /// Même séquence que le Terminal qui a réussi :
-    /// diskutil unmount, mkdir -p, ntfsmac mount.
-    /// Le mot de passe passe par la fenêtre macOS. SUDO_* est posé comme avec sudo,
-    /// sinon ntfsmac répond PREMOUNT_BRIDGE_UNOBSERVED.
     static func monter(_ id: String) -> (ok: Bool, journal: String) {
         guard identifiantSain(id), let binaire = binaireNtfsmac() else {
             return (false, "ntfsmac introuvable. Installe-le : brew install ntfsmac")
@@ -126,34 +119,59 @@ enum Systeme {
         return String(id[..<s])
     }
 
+    /// Vrai sudo dans Terminal. do shell script est root, mais pas une session sudo :
+    /// ntfsmac répond Insufficient permissions et PREMOUNT_BRIDGE_UNOBSERVED.
     static func admin(_ corps: String) -> (ok: Bool, journal: String) {
-        let uid = getuid()
-        let gid = getgid()
-        let user = NSUserName()
-        let home = NSHomeDirectory()
-        let fichier = "/tmp/damantfs-\(UUID().uuidString).sh"
-        let script = """
+        let id = UUID().uuidString
+        let inner = "/tmp/damantfs-\(id)-root.sh"
+        let lanceur = "/tmp/damantfs-\(id).sh"
+        let journal = "/tmp/damantfs-\(id).log"
+        let scriptRoot = """
         #!/bin/bash
-        export SUDO_UID=\(uid)
-        export SUDO_GID=\(gid)
-        export SUDO_USER=\(user)
-        export USER=\(user)
-        export HOME=\(home)
-        export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        set +e
         \(corps)
         """
+        let scriptLanceur = """
+        #!/bin/bash
+        echo "DamaNTFS : entre le mot de passe du Mac." > /dev/tty
+        sudo -k
+        sudo /bin/bash \(q(inner)) > \(q(journal)) 2>&1
+        echo "SUDO_RC=$?" >> \(q(journal))
+        echo "Terminé. Tu peux fermer cette fenêtre." > /dev/tty
+        """
         do {
-            try script.write(to: URL(fileURLWithPath: fichier), atomically: true, encoding: .utf8)
+            try scriptRoot.write(to: URL(fileURLWithPath: inner), atomically: true, encoding: .utf8)
+            try scriptLanceur.write(to: URL(fileURLWithPath: lanceur), atomically: true, encoding: .utf8)
         } catch {
             return (false, error.localizedDescription)
         }
-        let apple = "do shell script \"/bin/bash \(fichier)\" with administrator privileges"
-        let r = lancer("/usr/bin/osascript", ["-e", apple])
-        try? FileManager.default.removeItem(atPath: fichier)
-        let texte = String(decoding: r.sortie, as: UTF8.self)
-            .replacingOccurrences(of: "\r", with: "\n")
+        let apple = """
+        tell application "Terminal"
+            activate
+            do script "/bin/bash \(lanceur)"
+        end tell
+        """
+        let depart = lancer("/usr/bin/osascript", ["-e", apple])
+        if depart.code != 0 {
+            let erreur = String(decoding: depart.sortie, as: UTF8.self)
+            return (false, "Impossible d'ouvrir Terminal. Autorise DamaNTFS à contrôler Terminal (Réglages, Confidentialité, Automatisation).\n\(erreur)")
+        }
+        let debut = Date()
+        var texte = ""
+        while Date().timeIntervalSince(debut) < 180 {
+            if let data = FileManager.default.contents(atPath: journal) {
+                texte = String(decoding: data, as: UTF8.self)
+                if texte.contains("SUDO_RC=") { break }
+            }
+            Thread.sleep(forTimeInterval: 0.4)
+        }
+        try? FileManager.default.removeItem(atPath: inner)
+        try? FileManager.default.removeItem(atPath: lanceur)
+        if texte.isEmpty {
+            return (false, "Terminal ouvert, mais aucune sortie après 3 minutes. Mot de passe annulé ?")
+        }
         let ok = texte.contains("RC=0") || texte.contains(" mounted")
-        return (ok, texte.isEmpty ? "osascript n'a rien renvoyé (code \(r.code)). Mot de passe annulé ?" : texte)
+        return (ok, texte)
     }
 
     static func q(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
